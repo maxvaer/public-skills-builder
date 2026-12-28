@@ -59,28 +59,31 @@ cp .env.example .env
 
 ## Output
 
-One markdown skill file per vulnerability class, ready to load into Claude Code:
+One Claude Code skill directory per vulnerability class, drop-in installable:
 
 ```
 skills/
-  hunt-idor.md
-  hunt-ssrf.md
-  hunt-xss.md
-  hunt-rce.md
-  hunt-oauth.md
-  hunt-sqli.md
-  hunt-business-logic.md
-  ... (18 vuln classes total)
+  hunt-idor/SKILL.md
+  hunt-ssrf/SKILL.md
+  hunt-xss/SKILL.md
+  hunt-rce/SKILL.md
+  hunt-sqli/SKILL.md
+  hunt-business-logic/SKILL.md
+  ... (one per class with enough reports)
   README.md  ← index of all skills
 ```
 
-Each skill file contains:
+Each `SKILL.md` contains:
 - Crown jewel targets
 - Attack surface signals
 - Step-by-step hunting methodology
 - Payloads and grep patterns
+- Common root causes
 - Bypass techniques
 - Gate 0 validation checklist
+- Real impact examples (citing the source report URLs)
+- **Chains & Compositions** — how to combine this bug with others for higher severity
+- **Related Skills** — cross-references to the sibling skills it chains with
 
 ---
 
@@ -140,20 +143,28 @@ the corpus is in — the frontmatter records `analyzed: N` honestly alongside th
 
 `idor` `ssrf` `xss` `sqli` `rce` `auth-bypass` `oauth` `race-condition`
 `business-logic` `graphql` `cache-poison` `xxe` `upload` `ssti` `csrf`
-`subdomain` `llm-ai` `crypto`
+`subdomain` `llm-ai` `crypto` `path-traversal` `open-redirect`
+`info-disclosure` `misconfig` `dos` `memory-corruption`
+
+A class is emitted only when enough reports fall into it (`--min-reports`, default 3), so the
+exact set depends on the corpus.
 
 ---
 
 ## Using the Skills in Claude Code
 
-Once generated, load a skill into Claude Code by pointing it at the file:
+Each skill is a `hunt-<class>/SKILL.md` directory. Copy the ones you want into a project's
+`.claude/skills/` (or a plugin's `skills/`) and Claude Code loads them by name:
 
 ```bash
-claude
-# Then: "Load skills/hunt-idor.md and help me hunt IDOR on target.com"
+cp -r skills/hunt-idor ~/myproject/.claude/skills/
 ```
 
-Or copy skill files into your Claude Code project's `.claude/` directory so they load automatically.
+Or read one directly:
+
+```bash
+cat skills/hunt-ssrf/SKILL.md
+```
 
 ---
 

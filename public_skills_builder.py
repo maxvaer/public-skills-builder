@@ -54,18 +54,28 @@ VULN_KEYWORDS = {
     "sqli":            ["sql injection", "sqli", "blind sql", "error-based sql"],
     "rce":             ["rce", "remote code execution", "command injection", "code execution"],
     "auth-bypass":     ["authentication bypass", "auth bypass", "2fa bypass", "mfa bypass"],
-    "oauth":           ["oauth", "oidc", "jwt", "pkce", "token theft", "open redirect"],
+    "oauth":           ["oauth", "oidc", "jwt", "pkce", "token theft"],
     "race-condition":  ["race condition", "toctou", "double-spend", "concurrent"],
     "business-logic":  ["business logic", "price manipulation", "logic flaw", "workflow bypass"],
     "graphql":         ["graphql", "introspection", "batching", "alias bypass"],
     "cache-poison":    ["cache poison", "cache deception", "web cache"],
     "xxe":             ["xxe", "xml external entity", "xml injection"],
-    "upload":          ["file upload", "unrestricted upload", "webshell", "path traversal"],
+    "upload":          ["file upload", "unrestricted upload", "webshell"],
     "ssti":            ["ssti", "server-side template", "template injection"],
     "csrf":            ["csrf", "cross-site request forgery"],
     "subdomain":       ["subdomain takeover", "dangling dns", "cname takeover"],
     "llm-ai":          ["prompt injection", "llm", "ai chatbot", "indirect injection", "ascii smuggling"],
     "crypto":          ["timing attack", "hmac", "signature bypass", "weak crypto", "replay attack"],
+    "path-traversal":  ["path traversal", "directory traversal", "lfi", "local file inclusion",
+                        "arbitrary file read", "file disclosure"],
+    "open-redirect":   ["open redirect", "unvalidated redirect", "url redirect"],
+    "info-disclosure": ["information disclosure", "info leak", "sensitive data exposure",
+                        "verbose error", "stack trace", "source code disclosure", "debug mode"],
+    "misconfig":       ["misconfiguration", "security misconfiguration", "default credentials",
+                        "exposed config", "directory listing", "cors misconfiguration"],
+    "dos":             ["denial of service", "dos", "resource exhaustion", "redos", "regex dos"],
+    "memory-corruption": ["buffer overflow", "memory corruption", "use-after-free",
+                          "out-of-bounds", "out of bounds", "segmentation fault", "heap overflow"],
 }
 
 # Map a local corpus' own class label (e.g. hexbrain `class_slug`) onto this tool's
@@ -84,6 +94,14 @@ LOCAL_CLASS_REMAP = {
     "csrf":   "csrf",
     "logic":  "business-logic",
     "crypto": "crypto",
+    "trav":   "path-traversal",
+    "redir":  "open-redirect",
+    "info":   "info-disclosure",
+    "conf":   "misconfig",
+    "dos":    "dos",
+    "mem":    "memory-corruption",
+    # `inj` (generic injection) and `other` stay unmapped: the keyword classifier sorts
+    # them into sqli/rce/ssti/xxe where the title says so, else misc.
 }
 
 
@@ -473,12 +491,16 @@ def rank_reports(reports: list[dict]) -> list[dict]:
 
 
 def group_by_vuln(reports: list[dict]) -> dict[str, list[dict]]:
-    """Group reports by vuln class. A record that already carries a trusted
-    `vuln_class` (e.g. a local corpus' own label) keeps it; everything else is
-    classified from its title + weakness."""
+    """Group reports by vuln class. A specific title/weakness keyword wins (so a report
+    that literally says "SSTI" or "race condition" is classed that way); otherwise a
+    record's own corpus label (`vuln_class`, e.g. a hexbrain slug) is the fallback. Records
+    with neither — non-local sources whose title matches nothing — land in `misc`."""
     groups: dict[str, list[dict]] = defaultdict(list)
     for r in reports:
-        cls = r.get("vuln_class") or classify_report(r["title"], r.get("weakness", ""))
+        preset = r.get("vuln_class")                       # trusted corpus label, if any
+        cls = classify_report(r["title"], r.get("weakness", ""))
+        if cls == "misc" and preset:
+            cls = preset
         r["vuln_class"] = cls
         groups[cls].append(r)
     return dict(groups)
@@ -521,17 +543,38 @@ How do defenders try to block this, and how do hunters bypass those defenses?
 3. Can it be reproduced in 10 minutes from scratch?
 
 ## Real Impact Examples
-2-3 anonymized attack scenarios from the reports below that show actual business impact.
+2-3 attack scenarios drawn from the reports below that show actual business impact. When a
+scenario is based on a specific report, cite that report's URL/ID (see Citation rules).
+
+## Chains & Compositions (Senior Hunting)
+The real payout is often in chaining this bug to another primitive to escalate severity. Give 3-5
+concrete chains, each as: the starting primitive → the second primitive → the combined impact.
+Prefer chains you can see evidenced in the reports below; where a chain ends in another vuln class,
+name the sibling skill to pivot to (from this list, exact names): {siblings}
+
+## Related Skills
+A short bullet list cross-referencing the sibling skills above that most often combine with this
+class, and the one-line reason each pairs with it. Use only names from: {siblings}
+
+## Citation rules
+- When you reference a specific disclosed report, cite the exact URL or report ID as it appears in
+  the Reports section below (e.g. `https://hackerone.com/reports/12345`).
+- NEVER invent a report number, a bounty/dollar amount, or a program name. Only state a bounty
+  figure if it literally appears in a report's text. Unsure → describe the pattern without a number.
 
 Reports:
 {reports}
 
-Write the skill in clean markdown. No preamble. Start directly with ## Crown Jewel Targets.
+Write the skill in clean markdown. No preamble. Start directly with ## Crown Jewel Targets. Produce
+the sections in the order listed above.
 """
 
 
-def generate_skill(client: anthropic.Anthropic, vuln_class: str, reports: list[dict]) -> str:
-    """Send grouped reports to Claude and get a skill file back."""
+def generate_skill(client: anthropic.Anthropic, vuln_class: str, reports: list[dict],
+                   siblings: list[str] | None = None) -> str:
+    """Send grouped reports to Claude and get a skill file back. `siblings` are the other
+    skills being generated (as `hunt-<class>`), offered to the model for cross-referencing
+    chains — so the pack interlinks like a real skill library instead of standing alone."""
 
     # Build report summaries (no PII/URLs redacted for public reports)
     report_text = ""
@@ -552,17 +595,19 @@ def generate_skill(client: anthropic.Anthropic, vuln_class: str, reports: list[d
             report_text += f"Impact: {r['impact'][:500]}\n"
         report_text += "\n"
 
+    sib = ", ".join(sorted(siblings)) if siblings else "(no sibling skills available)"
     prompt = SKILL_PROMPT.format(
         vuln_class=vuln_class.replace("-", " ").upper(),
         count=len(reports),
         reports=report_text,
+        siblings=sib,
     )
 
     for attempt in range(3):
         try:
             msg = client.messages.create(
                 model="claude-sonnet-4-6",
-                max_tokens=4096,
+                max_tokens=8192,   # room for the added chains/related sections without truncation
                 messages=[{"role": "user", "content": prompt}],
             )
             return msg.content[0].text
@@ -578,40 +623,39 @@ def generate_skill(client: anthropic.Anthropic, vuln_class: str, reports: list[d
 
 
 def write_skill_file(out_dir: Path, vuln_class: str, content: str, report_count: int,
-                     sources: list[str], analyzed: int | None = None):
-    """Write a skill file with YAML frontmatter. `analyzed` is how many of the class'
-    reports were actually sent to the model (the top-ranked slice), which is <=
-    report_count — recorded honestly rather than implying all were read."""
-    # Extract a one-liner description from the content
-    first_line = ""
-    for line in content.split("\n"):
-        line = line.strip()
-        if line and not line.startswith("#") and len(line) > 30:
-            first_line = line[:120]
-            break
-
+                     sources: list[str], analyzed: int | None = None,
+                     programs: list[str] | None = None):
+    """Write a skill as `<out_dir>/hunt-<name>/SKILL.md` (the Claude Code plugin layout, so
+    the pack is drop-in installable). `analyzed` is how many of the class' reports were
+    actually sent to the model (the top-ranked slice); `programs` are the top programs seen,
+    folded into the description so it triggers on concrete names."""
     name = vuln_class.lower().replace(" ", "-").replace("_", "-")
     analyzed = report_count if analyzed is None else min(analyzed, report_count)
     built_from = (f"the top {analyzed} of {report_count}" if analyzed < report_count
                   else f"{report_count}")
+    human = vuln_class.replace('-', ' ')
+    prog_bit = f" Seen on {', '.join(programs[:4])}." if programs else ""
     description = (
-        f"Hunting skill for {vuln_class.replace('-', ' ')} vulnerabilities. "
-        f"Built from {built_from} public bug bounty reports. "
-        f"Use when hunting {vuln_class.replace('-', ' ')} on any target."
+        f"Hunting skill for {human} vulnerabilities, built from {built_from} public bug "
+        f"bounty reports with real payloads, chains, and bypasses.{prog_bit} "
+        f"Use when hunting {human} on any target."
     )[:300]
 
     frontmatter = f"""---
 name: hunt-{name}
 description: {description}
-sources: {", ".join(set(sources))}
+sources: {", ".join(sorted(set(sources)))}
 report_count: {report_count}
 analyzed: {analyzed}
 ---
 
 """
-    filepath = out_dir / f"hunt-{name}.md"
+    skill_dir = out_dir / f"hunt-{name}"
+    skill_dir.mkdir(parents=True, exist_ok=True)
+    filepath = skill_dir / "SKILL.md"
     filepath.write_text(frontmatter + content, encoding="utf-8")
-    print(f"[+] Written: {filepath.name} ({report_count} reports)")
+    rel = f"{skill_dir.name}/SKILL.md"
+    print(f"[+] Written: {rel} ({report_count} reports)")
     return filepath
 
 
@@ -631,12 +675,14 @@ def write_index(out_dir: Path, skills: list[dict]):
     lines += [
         "",
         "## Usage with Claude Code",
+        "Each skill is a `hunt-<class>/SKILL.md` directory — copy the ones you want into your",
+        "project's `.claude/skills/` (or a plugin's `skills/`) and Claude Code loads them by name.",
         "```bash",
-        "# Load a skill",
-        "cat skills/hunt-idor.md | claude",
+        "# Install a skill into a project",
+        "cp -r skills/hunt-idor ~/myproject/.claude/skills/",
         "",
-        "# Or reference in your CLAUDE.md",
-        "cat skills/hunt-ssrf.md >> ~/.claude/CLAUDE.md",
+        "# Or read one directly",
+        "cat skills/hunt-ssrf/SKILL.md",
         "```",
     ]
 
@@ -756,6 +802,11 @@ def main():
 
     print(f"[*] Vuln classes found: {', '.join(f'{k}({len(v)})' for k, v in sorted(groups.items(), key=lambda x: -len(x[1])))}")
 
+    # Classes that will actually produce a skill — offered to each generation as the set of
+    # sibling skills it may cross-reference in its chains.
+    eligible = [c for c, rs in groups.items() if len(rs) >= args.min_reports]
+    sibling_names = sorted(f"hunt-{c}" for c in eligible)
+
     # --- Generate skills ---
     skills_written = []
     try:
@@ -768,18 +819,27 @@ def main():
             # order the corpus is in.
             reports = rank_reports(reports)
             analyzed = min(MAX_REPORTS_PER_SKILL, len(reports))
+            siblings = [s for s in sibling_names if s != f"hunt-{vuln_class}"]
+            # Top programs among the analyzed reports, for a concrete description.
+            prog_counts = defaultdict(int)
+            for r in reports[:analyzed]:
+                if r.get("program"):
+                    prog_counts[r["program"]] += 1
+            top_programs = [p for p, _ in sorted(prog_counts.items(), key=lambda x: -x[1])]
+
             print(f"\n[*] Generating skill: {vuln_class} "
                   f"(top {analyzed} of {len(reports)} reports)...")
-            content = generate_skill(client, vuln_class, reports)
+            content = generate_skill(client, vuln_class, reports, siblings)
 
             sources = list(set(r["source"].split(":")[0] for r in reports))
-            filepath = write_skill_file(out_dir, vuln_class, content, len(reports), sources, analyzed)
+            filepath = write_skill_file(out_dir, vuln_class, content, len(reports), sources,
+                                        analyzed, top_programs)
 
             skills_written.append({
                 "name":    f"hunt-{vuln_class}",
-                "file":    filepath.name,
+                "file":    f"{filepath.parent.name}/{filepath.name}",
                 "count":   len(reports),
-                "sources": ", ".join(sources),
+                "sources": ", ".join(sorted(set(sources))),
             })
             time.sleep(1)  # be nice to the API
 
