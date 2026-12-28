@@ -53,6 +53,7 @@ cp .env.example .env
 | HackerOne public feed | None | Publicly disclosed reports |
 | HackerOne REST API | H1 API key | Your own resolved reports |
 | GitHub writeup repos | None (optional token) | 1,200+ community writeups |
+| Local JSONL corpus | None | A pre-scraped corpus you already have, **with full report bodies** |
 
 ---
 
@@ -100,7 +101,33 @@ python3 public_skills_builder.py --vuln-type idor ssrf xss oauth
 
 # Specific H1 program
 python3 public_skills_builder.py --source h1 --program shopify --limit 200
+
+# Local pre-scraped corpus (one JSON object per line, .jsonl or .jsonl.gz)
+# --limit 0 uses the whole corpus; the local source is opt-in and never part of --source all
+python3 public_skills_builder.py --source local --file path/to/reports.jsonl.gz --limit 0
 ```
+
+### Local JSONL corpus
+
+`--source local --file <corpus.jsonl[.gz]>` builds skills from a corpus you have already
+scraped, one JSON object per line. Unlike the public GitHub / HackerOne-feed sources (titles and
+links only), a local corpus carries the **full report body**, so the generated skills are grounded
+in real report text. Each record is mapped by these fields (all optional except a title or body):
+
+| Record field | Used as | Notes |
+|--------------|---------|-------|
+| `title` | report title | |
+| `body` (else `summary`) | report body sent to the model | the literal `"None"` summary is ignored |
+| `class_slug` | vuln class | trusted labels are kept; unknown slugs fall back to keyword classification |
+| `weakness` (else `class`) | weakness name | string or list |
+| `program` | program | |
+| `hackerone_url` (else `url`) | report URL | |
+| `disclosed` (else `published`) | disclosure date | |
+| `id` | record id | derived from the title when absent |
+
+A `class_slug` is remapped onto this tool's classes where it is unambiguous (`acl`→`idor`,
+`auth`→`auth-bypass`, `logic`→`business-logic`, and the direct matches); any other slug is
+keyword-classified from the title + weakness, landing in `misc` if nothing matches.
 
 ---
 

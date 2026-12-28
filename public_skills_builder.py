@@ -18,6 +18,7 @@ import os
 import re
 import sys
 import json
+import gzip
 import time
 import argparse
 import textwrap
@@ -65,6 +66,24 @@ VULN_KEYWORDS = {
     "subdomain":       ["subdomain takeover", "dangling dns", "cname takeover"],
     "llm-ai":          ["prompt injection", "llm", "ai chatbot", "indirect injection", "ascii smuggling"],
     "crypto":          ["timing attack", "hmac", "signature bypass", "weak crypto", "replay attack"],
+}
+
+# Map a local corpus' own class label (e.g. hexbrain `class_slug`) onto this tool's
+# vuln classes, so a pre-classified report keeps its real label instead of being
+# re-guessed from the title. A slug not listed here is left unmapped and falls back
+# to the keyword classifier (so `inj`/`redir`/`trav`/`info`/... still get a best-effort
+# class from their title + weakness text).
+LOCAL_CLASS_REMAP = {
+    "xss":    "xss",
+    "idor":   "idor",
+    "acl":    "idor",            # broken access control → IDOR family
+    "auth":   "auth-bypass",
+    "rce":    "rce",
+    "sqli":   "sqli",
+    "ssrf":   "ssrf",
+    "csrf":   "csrf",
+    "logic":  "business-logic",
+    "crypto": "crypto",
 }
 
 
@@ -336,6 +355,93 @@ def fetch_github_writeups(limit: int) -> list[dict]:
 
 
 # ---------------------------------------------------------------------------
+# Source 4: local JSONL corpus (already-scraped reports, e.g. hexbrain)
+# ---------------------------------------------------------------------------
+
+def _open_maybe_gzip(path: Path):
+    """Open a .jsonl or .jsonl.gz file as text, transparently."""
+    if path.suffix == ".gz":
+        return gzip.open(path, "rt", encoding="utf-8")
+    return open(path, "r", encoding="utf-8")
+
+
+def fetch_local_jsonl(path_str: str, limit: int) -> list[dict]:
+    """Load pre-scraped disclosed reports from a local JSONL(.gz) corpus — one JSON
+    object per line — and map them onto the record shape the rest of the tool uses.
+
+    Built for the hexbrain corpus (fields: id, title, weakness, program, class_slug,
+    summary, body, hackerone_url, disclosed, published), but any corpus works as long
+    as it provides a title and some body text. Unlike the GitHub / h1-public sources,
+    these records carry the full report body AND a real vuln label, so the generated
+    skills are grounded in actual report text rather than titles alone.
+
+    limit <= 0 means read the whole corpus (recommended for a full build)."""
+    path = Path(path_str)
+    if not path.exists():
+        print(f"[!] Local corpus not found: {path}")
+        return []
+
+    print(f"[*] Loading local corpus {path.name} (limit={'all' if limit <= 0 else limit})...")
+    reports: list[dict] = []
+    skipped = 0
+    with _open_maybe_gzip(path) as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            if limit > 0 and len(reports) >= limit:
+                break
+            try:
+                d = json.loads(line)
+            except json.JSONDecodeError:
+                skipped += 1
+                continue
+
+            title = (d.get("title") or "").strip()
+            # Prefer the full body; fall back to a real summary (hexbrain stores the
+            # literal string "None" when absent, so guard against it).
+            body = (d.get("body") or "").strip()
+            summary = (d.get("summary") or "").strip()
+            if summary.lower() == "none":
+                summary = ""
+            description = body or summary
+            if not title and not description:
+                skipped += 1
+                continue
+
+            # `weakness` is usually a string but can be a list in some corpora; the
+            # keyword classifier needs a str, so normalise it.
+            weakness = d.get("weakness") or d.get("class") or ""
+            if isinstance(weakness, (list, tuple)):
+                weakness = ", ".join(str(w) for w in weakness)
+            weakness = str(weakness)
+
+            slug = (d.get("class_slug") or "").strip().lower()
+            # Use the corpus' own label where we trust it; otherwise leave it unset so
+            # group_by_vuln keyword-classifies this record.
+            vuln_class = LOCAL_CLASS_REMAP.get(slug)
+
+            rec = {
+                "source":       "local",
+                "id":           str(d.get("id") or re.sub(r"[^a-z0-9]", "-", title.lower())[:40]),
+                "title":        title,
+                "severity":     d.get("severity") or "",          # hexbrain has no severity
+                "weakness":     weakness,
+                "description":  description,
+                "impact":       d.get("impact") or "",
+                "program":      d.get("program") or "",
+                "url":          d.get("hackerone_url") or d.get("url") or "",
+                "disclosed_at": d.get("disclosed") or d.get("published") or "",
+            }
+            if vuln_class:
+                rec["vuln_class"] = vuln_class                     # honoured by group_by_vuln
+            reports.append(rec)
+
+    print(f"[+] Loaded {len(reports)} local reports" + (f" ({skipped} skipped)" if skipped else ""))
+    return reports
+
+
+# ---------------------------------------------------------------------------
 # Classification
 # ---------------------------------------------------------------------------
 
@@ -349,10 +455,12 @@ def classify_report(title: str, weakness: str) -> str:
 
 
 def group_by_vuln(reports: list[dict]) -> dict[str, list[dict]]:
-    """Group reports by vuln class."""
+    """Group reports by vuln class. A record that already carries a trusted
+    `vuln_class` (e.g. a local corpus' own label) keeps it; everything else is
+    classified from its title + weakness."""
     groups: dict[str, list[dict]] = defaultdict(list)
     for r in reports:
-        cls = classify_report(r["title"], r.get("weakness", ""))
+        cls = r.get("vuln_class") or classify_report(r["title"], r.get("weakness", ""))
         r["vuln_class"] = cls
         groups[cls].append(r)
     return dict(groups)
@@ -534,11 +642,14 @@ def parse_args():
           python public_skills_builder.py --source github --limit 100
         """),
     )
-    p.add_argument("--source", choices=["h1", "h1-public", "github", "all"], default="all")
+    p.add_argument("--source", choices=["h1", "h1-public", "github", "local", "all"], default="all")
+    p.add_argument("--file", help="Path to a local JSONL(.gz) corpus (required for --source local), "
+                                  "e.g. ../Ares/data/hexbrain/reports.jsonl.gz")
     p.add_argument("--program", help="H1 program handle (e.g. shopify, hackerone)")
     p.add_argument("--vuln-type", nargs="+", choices=list(VULN_KEYWORDS.keys()),
                    help="Only generate skills for these vuln classes")
-    p.add_argument("--limit", type=int, default=500, help="Max reports to fetch (default: 500)")
+    p.add_argument("--limit", type=int, default=500,
+                   help="Max reports to fetch (default: 500; use 0 for the whole local corpus)")
     p.add_argument("--out", default="skills", help="Output directory (default: skills/)")
     p.add_argument("--min-reports", type=int, default=3,
                    help="Min reports per class to generate a skill (default: 3)")
@@ -565,6 +676,10 @@ def main():
         print("[!] Set ANTHROPIC_API_KEY in .env or environment")
         sys.exit(1)
 
+    if args.source == "local" and not args.file:
+        print("[!] --source local requires --file <path-to-corpus.jsonl[.gz]>")
+        sys.exit(1)
+
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
 
@@ -574,6 +689,10 @@ def main():
     all_reports: list[dict] = []
 
     try:
+        # Local corpus is opt-in only (never part of "all"): it needs an explicit --file.
+        if args.source == "local":
+            all_reports += fetch_local_jsonl(args.file, args.limit)
+
         if args.source in ("h1", "all"):
             h1_key = os.getenv("H1_API_KEY", "")
             if h1_key:
