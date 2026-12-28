@@ -435,6 +435,14 @@ def fetch_local_jsonl(path_str: str, limit: int) -> list[dict]:
             }
             if vuln_class:
                 rec["vuln_class"] = vuln_class                     # honoured by group_by_vuln
+            # Ranking signals (private keys, ignored by the generator): prefer the
+            # highest-signal reports — most upvoted, then most recent — over whatever
+            # order the corpus happens to be in (hexbrain is oldest-id-first).
+            try:
+                rec["_upvotes"] = int(str(d.get("upvotes") or "0").strip() or "0")
+            except ValueError:
+                rec["_upvotes"] = 0
+            rec["_ts"] = str(d.get("published") or "")             # ISO8601 sorts lexically
             reports.append(rec)
 
     print(f"[+] Loaded {len(reports)} local reports" + (f" ({skipped} skipped)" if skipped else ""))
@@ -452,6 +460,16 @@ def classify_report(title: str, weakness: str) -> str:
         if any(kw in text for kw in keywords):
             return vuln_class
     return "misc"
+
+
+MAX_REPORTS_PER_SKILL = 30   # how many reports from each class are sent to the model
+
+
+def rank_reports(reports: list[dict]) -> list[dict]:
+    """Order a class' reports best-first so the top MAX_REPORTS_PER_SKILL sent to the
+    model are the highest-signal ones: most upvoted, then most recent. Records with no
+    ranking signals (non-local sources) keep their original order (stable sort)."""
+    return sorted(reports, key=lambda r: (r.get("_upvotes", 0), r.get("_ts", "")), reverse=True)
 
 
 def group_by_vuln(reports: list[dict]) -> dict[str, list[dict]]:
@@ -517,7 +535,7 @@ def generate_skill(client: anthropic.Anthropic, vuln_class: str, reports: list[d
 
     # Build report summaries (no PII/URLs redacted for public reports)
     report_text = ""
-    for i, r in enumerate(reports[:30], 1):  # cap at 30 per skill
+    for i, r in enumerate(reports[:MAX_REPORTS_PER_SKILL], 1):  # cap per skill
         report_text += f"\n### Report {i}: {r['title']}\n"
         if r.get("severity"):
             report_text += f"Severity: {r['severity']}\n"
@@ -559,8 +577,11 @@ def generate_skill(client: anthropic.Anthropic, vuln_class: str, reports: list[d
     return f"# {vuln_class}\n\n*Generation failed. Try again.*\n"
 
 
-def write_skill_file(out_dir: Path, vuln_class: str, content: str, report_count: int, sources: list[str]):
-    """Write a skill file with YAML frontmatter."""
+def write_skill_file(out_dir: Path, vuln_class: str, content: str, report_count: int,
+                     sources: list[str], analyzed: int | None = None):
+    """Write a skill file with YAML frontmatter. `analyzed` is how many of the class'
+    reports were actually sent to the model (the top-ranked slice), which is <=
+    report_count — recorded honestly rather than implying all were read."""
     # Extract a one-liner description from the content
     first_line = ""
     for line in content.split("\n"):
@@ -570,9 +591,12 @@ def write_skill_file(out_dir: Path, vuln_class: str, content: str, report_count:
             break
 
     name = vuln_class.lower().replace(" ", "-").replace("_", "-")
+    analyzed = report_count if analyzed is None else min(analyzed, report_count)
+    built_from = (f"the top {analyzed} of {report_count}" if analyzed < report_count
+                  else f"{report_count}")
     description = (
         f"Hunting skill for {vuln_class.replace('-', ' ')} vulnerabilities. "
-        f"Built from {report_count} public bug bounty reports. "
+        f"Built from {built_from} public bug bounty reports. "
         f"Use when hunting {vuln_class.replace('-', ' ')} on any target."
     )[:300]
 
@@ -581,6 +605,7 @@ name: hunt-{name}
 description: {description}
 sources: {", ".join(set(sources))}
 report_count: {report_count}
+analyzed: {analyzed}
 ---
 
 """
@@ -653,6 +678,8 @@ def parse_args():
     p.add_argument("--out", default="skills", help="Output directory (default: skills/)")
     p.add_argument("--min-reports", type=int, default=3,
                    help="Min reports per class to generate a skill (default: 3)")
+    p.add_argument("--keep-misc", action="store_true",
+                   help="Also generate a skill for the unclassified 'misc' bucket (off by default)")
     return p.parse_args()
 
 
@@ -718,6 +745,12 @@ def main():
     # --- Group by vuln class ---
     groups = group_by_vuln(all_reports)
 
+    # `misc` is the catch-all for reports that match no class — an unfocused bucket, so
+    # it is skipped by default (--keep-misc to generate it anyway).
+    if "misc" in groups and not args.keep_misc:
+        print(f"[~] Skipping misc ({len(groups['misc'])} unclassified reports; --keep-misc to include)")
+        groups.pop("misc")
+
     if args.vuln_type:
         groups = {k: v for k, v in groups.items() if k in args.vuln_type}
 
@@ -731,11 +764,16 @@ def main():
                 print(f"[~] Skipping {vuln_class} ({len(reports)} reports < min {args.min_reports})")
                 continue
 
-            print(f"\n[*] Generating skill: {vuln_class} ({len(reports)} reports)...")
+            # Send the highest-signal reports (most upvoted, most recent), not whatever
+            # order the corpus is in.
+            reports = rank_reports(reports)
+            analyzed = min(MAX_REPORTS_PER_SKILL, len(reports))
+            print(f"\n[*] Generating skill: {vuln_class} "
+                  f"(top {analyzed} of {len(reports)} reports)...")
             content = generate_skill(client, vuln_class, reports)
 
             sources = list(set(r["source"].split(":")[0] for r in reports))
-            filepath = write_skill_file(out_dir, vuln_class, content, len(reports), sources)
+            filepath = write_skill_file(out_dir, vuln_class, content, len(reports), sources, analyzed)
 
             skills_written.append({
                 "name":    f"hunt-{vuln_class}",

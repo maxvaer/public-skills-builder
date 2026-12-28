@@ -129,6 +129,11 @@ A `class_slug` is remapped onto this tool's classes where it is unambiguous (`ac
 `auth`→`auth-bypass`, `logic`→`business-logic`, and the direct matches); any other slug is
 keyword-classified from the title + weakness, landing in `misc` if nothing matches.
 
+Each class sends only its top reports to the model (30 by default); with upvotes/dates in the
+corpus (as hexbrain has), those are the **most-upvoted, most-recent** reports, not whatever order
+the corpus is in — the frontmatter records `analyzed: N` honestly alongside the class
+`report_count`. The unclassified `misc` bucket is skipped unless you pass `--keep-misc`.
+
 ---
 
 ## Supported Vuln Classes
