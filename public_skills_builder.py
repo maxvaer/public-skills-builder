@@ -47,21 +47,56 @@ GITHUB_WRITEUP_REPOS = [
     ("djadmin", "awesome-bug-bounty", "README.md"),
 ]
 
+# Classification is FIRST-MATCH-WINS in dict order (see classify_report). So the most
+# SPECIFIC classes are listed before the general bucket they would otherwise fall into
+# (nosqli before sqli, dom before xss, jwt before oauth, deserialization before rce,
+# cors/clickjacking/host-header/api-misconfig/source-leak before misconfig/info-disclosure,
+# mfa-bypass/brute-force/forgot-password/session before auth-bypass, …). Keep patterns
+# tight so a specific class only claims reports that are genuinely about it.
 VULN_KEYWORDS = {
+    # --- specific sub-classes (must precede their general parent) ---
+    "nosqli":          ["nosql", "mongodb injection", "$where", "$regex", "operator injection"],
+    "deserialization": ["deserializ", "insecure deserial", "ysoserial", "gadget chain",
+                        "object injection", "pickle deseri", "phpggc"],
+    "ssti":            ["ssti", "server-side template", "template injection"],
+    "xxe":             ["xxe", "xml external entity", "xml injection"],
+    "http-smuggling":  ["request smuggling", "http smuggling", "cl.te", "te.cl", "h2.cl", "desync"],
+    "cache-poison":    ["cache poison", "cache deception", "web cache"],
+    "dom":             ["dom xss", "dom-based", "dom clobbering", "postmessage", "client-side race"],
+    "jwt":             ["jwt", "json web token", "alg:none", "alg none", "rs256", "hs256",
+                        "jku", "kid injection"],
+    "cors":            ["cors", "cross-origin resource sharing", "access-control-allow-origin"],
+    "clickjacking":    ["clickjacking", "x-frame-options", "frame-ancestors", "ui redress"],
+    "host-header":     ["host header", "host-header", "x-forwarded-host", "password reset poison"],
+    "ldap":            ["ldap injection", "xpath injection"],
+    "websocket":       ["websocket", "cswsh", "web socket", "ws hijack"],
+    "grpc":            ["grpc", "grpc reflection"],
+    "source-leak":     ["source map", ".js.map", "source code disclosure", ".git/ exposure",
+                        "git repository exposure", "source leak"],
+    "api-misconfig":   ["mass assignment", "prototype pollution", "verb tampering",
+                        "http method override", "autobinding"],
+    "cicd":            ["ci/cd", "github actions", "pull_request_target", "pipeline injection",
+                        "workflow injection", "gitlab ci"],
+    "fintech-graphql": ["money movement mutation", "transfer mutation", "redemption mutation"],
+    "graphql":         ["graphql", "introspection", "alias bypass"],
+    "mfa-bypass":      ["mfa bypass", "2fa bypass", "two-factor bypass", "otp bypass"],
+    "brute-force":     ["brute force", "rate limit", "rate-limit", "no rate limiting", "otp brute"],
+    "forgot-password": ["forgot password", "password reset", "account recovery", "reset token"],
+    "session":         ["session fixation", "session management", "session hijack",
+                        "session invalidation", "cookie flag", "httponly", "samesite"],
+    "exceptional-conditions": ["unhandled exception", "null pointer", "panic on", "malformed input",
+                        "exceptional condition"],
+    # --- general classes ---
     "idor":            ["idor", "insecure direct object", "broken access control", "horizontal privilege"],
     "ssrf":            ["ssrf", "server-side request forgery", "internal metadata"],
-    "xss":             ["xss", "cross-site scripting", "stored xss", "reflected xss", "dom xss"],
+    "xss":             ["xss", "cross-site scripting", "stored xss", "reflected xss"],
     "sqli":            ["sql injection", "sqli", "blind sql", "error-based sql"],
     "rce":             ["rce", "remote code execution", "command injection", "code execution"],
-    "auth-bypass":     ["authentication bypass", "auth bypass", "2fa bypass", "mfa bypass"],
-    "oauth":           ["oauth", "oidc", "jwt", "pkce", "token theft"],
+    "auth-bypass":     ["authentication bypass", "auth bypass", "improper authentication"],
+    "oauth":           ["oauth", "oidc", "pkce", "redirect_uri"],
     "race-condition":  ["race condition", "toctou", "double-spend", "concurrent"],
     "business-logic":  ["business logic", "price manipulation", "logic flaw", "workflow bypass"],
-    "graphql":         ["graphql", "introspection", "batching", "alias bypass"],
-    "cache-poison":    ["cache poison", "cache deception", "web cache"],
-    "xxe":             ["xxe", "xml external entity", "xml injection"],
     "upload":          ["file upload", "unrestricted upload", "webshell"],
-    "ssti":            ["ssti", "server-side template", "template injection"],
     "csrf":            ["csrf", "cross-site request forgery"],
     "subdomain":       ["subdomain takeover", "dangling dns", "cname takeover"],
     "llm-ai":          ["prompt injection", "llm", "ai chatbot", "indirect injection", "ascii smuggling"],
@@ -70,9 +105,9 @@ VULN_KEYWORDS = {
                         "arbitrary file read", "file disclosure"],
     "open-redirect":   ["open redirect", "unvalidated redirect", "url redirect"],
     "info-disclosure": ["information disclosure", "info leak", "sensitive data exposure",
-                        "verbose error", "stack trace", "source code disclosure", "debug mode"],
+                        "verbose error", "stack trace", "debug mode"],
     "misconfig":       ["misconfiguration", "security misconfiguration", "default credentials",
-                        "exposed config", "directory listing", "cors misconfiguration"],
+                        "exposed config", "directory listing"],
     "dos":             ["denial of service", "dos", "resource exhaustion", "redos", "regex dos"],
     "memory-corruption": ["buffer overflow", "memory corruption", "use-after-free",
                           "out-of-bounds", "out of bounds", "segmentation fault", "heap overflow"],
@@ -516,6 +551,9 @@ You will receive {count} public bug bounty reports about: **{vuln_class}**
 
 Your job is to extract GENERALIZABLE hunting knowledge — NOT to summarize individual reports.
 
+Write a DEEP, senior-level skill (aim for ~350-500 lines). Be concrete and specific throughout:
+real endpoint shapes, real header/param names, runnable commands. Thin and generic is a failure.
+
 Generate a hunting skill with these exact sections:
 
 ## Crown Jewel Targets
@@ -528,7 +566,10 @@ How do you recognize this attack surface in the wild? (URL patterns, response he
 Numbered steps. Specific. Actionable. What do you test first, second, third?
 
 ## Payload & Detection Patterns
-Concrete payloads, grep patterns, or curl commands. Format as code blocks.
+Rich, multi-block code: several payload variants (and their bypass mutations), copy-pasteable
+curl/grep commands, and tool invocations where relevant (Burp/Turbo Intruder, sqlmap, ffuf,
+nuclei, jwt_tool, etc.). Where it clarifies the root cause, show the INSECURE code pattern vs the
+SECURE fix side by side (e.g. unscoped ORM query vs. owner-scoped query). Label each block.
 
 ## Common Root Causes
 Why do developers introduce this bug? What shortcuts/mistakes cause it?
@@ -547,10 +588,19 @@ How do defenders try to block this, and how do hunters bypass those defenses?
 scenario is based on a specific report, cite that report's URL/ID (see Citation rules).
 
 ## Chains & Compositions (Senior Hunting)
-The real payout is often in chaining this bug to another primitive to escalate severity. Give 3-5
-concrete chains, each as: the starting primitive → the second primitive → the combined impact.
-Prefer chains you can see evidenced in the reports below; where a chain ends in another vuln class,
-name the sibling skill to pivot to (from this list, exact names): {siblings}
+This is the most important section — the real payout is chaining this bug to another primitive to
+escalate severity. Give 5-6 FULLY ELABORATED, named chains. Format each as:
+
+### Chain N — <short title: PrimitiveA + PrimitiveB → Combined Impact>
+- **A.** First step — the exact request/primitive, with a concrete example endpoint/payload.
+- **B.** Second step — how it composes; the concrete follow-up request.
+- **C.** Result — the combined impact and why neither half alone is as severe.
+- **Pivot:** the sibling skill this chain crosses into (exact name from: {siblings}).
+
+Prefer chains evidenced in the reports below; cite report URLs/IDs where a chain reflects one.
+After the chains, add an **Operator-level pattern** paragraph: the meta-lesson — the question a
+senior hunter asks to FIND such a chain next time (e.g. "when you confirm a read-primitive at A,
+immediately ask what state-change accepts the same identifier").
 
 ## Related Skills
 A short bullet list cross-referencing the sibling skills above that most often combine with this
@@ -596,11 +646,21 @@ PLATFORM_SIGNATURES: dict[str, list[str]] = {
                    r"server action", r"next-auth", r"x-middleware-subrequest"],
     "aspnet":     [r"asp\.net", r"viewstate", r"__viewstate", r"machinekey",
                    r"\.aspx\b", r"\btelerik\b", r"\.ashx\b"],
+    "nodejs":     [r"node\.js", r"\bnodejs\b", r"\bexpress\b", r"prototype pollution",
+                   r"\bnpm\b", r"\blodash\b", r"\bejs\b", r"child_process"],
+    "sharepoint": [r"sharepoint", r"\bspo\b", r"_vti_bin", r"/_layouts/", r"\bowa\b"],
+    "vmware":     [r"vmware", r"vcenter", r"vsphere", r"\besxi\b", r"vrealize", r"workspace one"],
+    "m365-entra": [r"azure ad", r"\bentra\b", r"office ?365", r"\bo365\b", r"\bm365\b",
+                   r"azuread", r"microsoft 365", r"onedrive", r"sharepoint online"],
+    "enterprise-vpn": [r"pulse secure", r"fortinet", r"fortigate", r"\bcitrix\b", r"globalprotect",
+                   r"ssl vpn", r"anyconnect", r"\bivanti\b", r"netscaler", r"\badc\b"],
 }
 
 PLATFORM_HUMAN: dict[str, str] = {
     "laravel": "Laravel", "springboot": "Spring Boot", "saml": "SAML / SSO",
     "okta": "Okta", "k8s": "Kubernetes & Docker", "nextjs": "Next.js", "aspnet": "ASP.NET",
+    "nodejs": "Node.js", "sharepoint": "Microsoft SharePoint", "vmware": "VMware vSphere / vCenter",
+    "m365-entra": "Microsoft 365 / Entra ID", "enterprise-vpn": "Enterprise SSL VPN appliances",
 }
 
 
@@ -670,6 +730,46 @@ WORKFLOW_SPECS: dict[str, dict] = {
                  "validate, report, and iterate. Emphasise feature-driven (not just technique-driven) "
                  "hunting and time management across a large scope.",
     },
+    "offensive-osint": {
+        "desc": "OSINT and external attack-surface reconnaissance for authorised engagements — "
+                "people/infra/credential intelligence that seeds the technical recon. Use to profile "
+                "an organisation before and alongside active recon.",
+        "brief": "Authorised external OSINT: enumerate the org's domains/ASNs/cloud footprint, employees "
+                 "and tech stack; hunt leaked secrets in public code, paste sites, and breach corpora; "
+                 "map third parties and acquisitions. Concrete sources/tools, and strict scope/ethics "
+                 "boundaries — intelligence only, never unauthorised access.",
+    },
+    "regression-hunting": {
+        "desc": "Re-testing a previously-hunted target on a retainer/continuous program — diff what "
+                "changed and hunt the new surface. Use when returning to a target you've seen before.",
+        "brief": "A regression loop: snapshot prior recon, re-run discovery, diff for new/changed hosts, "
+                 "endpoints, JS, and parameters, and focus hunting on the delta (new features, refactors, "
+                 "reopened bugs). Emphasise that fresh surface on a mature target is where the bugs are.",
+    },
+    "evidence-hygiene": {
+        "desc": "Evidence-capture and PoC-redaction discipline for submissions — what to capture, what "
+                "to redact, and how to prove impact safely. Use while building a report's proof.",
+        "brief": "Capture reproducible evidence while protecting people and systems: redact your own "
+                 "cookies/tokens/keys and third-party PII, prefer benign markers over destructive "
+                 "payloads, keep raw-but-private originals, and never run damaging actions on live "
+                 "accounts. A redaction checklist and safe-PoC patterns.",
+    },
+    "exploit-research": {
+        "desc": "Turning a scanner hit or a CVE into a scoped, working proof — the bridge from "
+                "'something looks vulnerable' to a reproducible PoC. Use when escalating a lead.",
+        "brief": "Methodically convert a lead into proof: fingerprint the exact version/config, find or "
+                 "adapt the technique (advisory, patch diff, public PoC), build the minimal safe proof, "
+                 "and bound blast radius. Emphasise reading patches/advisories and non-destructive "
+                 "confirmation over blindly firing exploits.",
+    },
+    "web3-audit": {
+        "desc": "Smart-contract and web3 security review methodology — the common bug classes and a "
+                "review checklist. Use when the target includes on-chain contracts or a dApp.",
+        "brief": "A contract-review loop over the high-value web3 bug classes: access-control and "
+                 "privileged functions, reentrancy, arithmetic/accounting desync, oracle/price "
+                 "manipulation, signature/replay, and upgradeability/proxy flaws. Tooling (static "
+                 "analysis, forking tests), and how to frame on-chain funds-at-risk impact.",
+    },
 }
 
 PLATFORM_PROMPT = """You are a senior bug bounty hunter writing a reusable, platform-specific hunting skill.
@@ -704,9 +804,11 @@ Concrete curl/HTTP probes and payloads as code blocks.
 2-3 scenarios. When one is based on a provided report, cite its URL/ID (see Citation rules).
 
 ## Chains & Compositions (Senior Hunting)
-3-5 concrete escalation chains specific to this stack, each starting primitive → second primitive →
-combined impact. Where a chain ends in a general vuln class, name the sibling skill to pivot to
-(exact names from this list): {siblings}
+5-6 fully elaborated, named escalation chains specific to this stack. Format each as a `### Chain N
+— <title>` with step **A./B./C.** (concrete endpoints/requests) and the combined impact, then a
+**Pivot:** line naming the sibling skill to cross into (exact names from this list): {siblings}
+End with an **Operator-level pattern** paragraph — the meta-lesson for finding such chains on this
+stack next time.
 
 ## Related Skills
 Cross-reference the sibling skills above that pair with this platform, one line each. Use only names
@@ -752,7 +854,7 @@ def _complete(client: anthropic.Anthropic, prompt: str) -> str | None:
         try:
             msg = client.messages.create(
                 model="claude-sonnet-4-6",
-                max_tokens=8192,
+                max_tokens=16000,
                 messages=[{"role": "user", "content": prompt}],
             )
             return msg.content[0].text
