@@ -570,6 +570,229 @@ the sections in the order listed above.
 """
 
 
+# ---------------------------------------------------------------------------
+# Platform-specific skills
+#
+# The corpus is labelled by vuln class, not by platform/framework, so there is no
+# "platform" field to group on. Instead we mine each report's title+body for known
+# platform fingerprints. Platform skills are knowledge-led technique catalogs (a
+# per-stack cheat sheet of default endpoints, version fingerprints, and known CVEs,
+# the same shape as the reference pack's hunt-laravel/hunt-springboot) — the matched
+# corpus reports are handed to the model as real-world corroboration where they exist,
+# not as the sole source. Signatures are deliberately broad; the prompt tells the model
+# to lean on platform knowledge and use matches only to ground concrete examples.
+# ---------------------------------------------------------------------------
+PLATFORM_SIGNATURES: dict[str, list[str]] = {
+    "laravel":    [r"\blaravel\b", r"_ignition", r"\btelescope\b", r"\bartisan\b",
+                   r"xsrf-token", r"app_key", r"\bblade\b"],
+    "springboot": [r"spring ?boot", r"\bactuator\b", r"whitelabel", r"spring4shell",
+                   r"\bjolokia\b", r"heapdump", r"x-application-context", r"\bspel\b"],
+    "saml":       [r"\bsaml\b", r"signature wrapping", r"\bxsw\b", r"saml assertion",
+                   r"/saml/", r"\bacs url\b", r"\bscim\b"],
+    "okta":       [r"\bokta\b", r"okta\.com", r"oktapreview"],
+    "k8s":        [r"kubernetes", r"\bkubelet\b", r"kube-system", r"\bk8s\b",
+                   r"\betcd\b", r":10250", r"kubeconfig"],
+    "nextjs":     [r"next\.js", r"\bnextjs\b", r"_next/", r"getserversideprops",
+                   r"server action", r"next-auth", r"x-middleware-subrequest"],
+    "aspnet":     [r"asp\.net", r"viewstate", r"__viewstate", r"machinekey",
+                   r"\.aspx\b", r"\btelerik\b", r"\.ashx\b"],
+}
+
+PLATFORM_HUMAN: dict[str, str] = {
+    "laravel": "Laravel", "springboot": "Spring Boot", "saml": "SAML / SSO",
+    "okta": "Okta", "k8s": "Kubernetes & Docker", "nextjs": "Next.js", "aspnet": "ASP.NET",
+}
+
+
+def match_platform_reports(reports: list[dict], platform: str) -> list[dict]:
+    """Return the corpus reports whose title+body match a platform's fingerprints,
+    ranked best-first. Used to ground a platform skill in real disclosures."""
+    pats = [re.compile(p, re.I) for p in PLATFORM_SIGNATURES[platform]]
+    hits = []
+    for r in reports:
+        hay = f"{r.get('title','')} {r.get('description','')}"
+        if any(p.search(hay) for p in pats):
+            hits.append(r)
+    return rank_reports(hits)
+
+
+# ---------------------------------------------------------------------------
+# Workflow / support skills
+#
+# These are methodology, not vulnerability reports — "how to recon", "how to scope",
+# "how to validate a finding", "how to write the report". The report corpus contains
+# none of that, so they are authored from a curated brief plus the model's own
+# knowledge (exactly how the reference pack's recon/scope/validate/report skills were
+# made). They cite tools and techniques, never invented report numbers or bounties.
+# ---------------------------------------------------------------------------
+WORKFLOW_SPECS: dict[str, dict] = {
+    "recon": {
+        "desc": "Recon and attack-surface mapping methodology — subdomain enumeration, live-host "
+                "discovery, content discovery, JS/API surface extraction, and prioritisation. Use "
+                "at the start of an engagement to build the target map.",
+        "brief": "A repeatable recon pipeline: passive sources (CT logs, DNS, archives), active "
+                 "enumeration (subfinder/amass/dnsx/httpx), content discovery (ffuf/dirsearch), "
+                 "JS and API surface mining, tech fingerprinting, and how to rank hosts so effort "
+                 "goes where impact is. Emphasise scope-gating every discovered asset and turning "
+                 "raw output into a prioritised target list.",
+    },
+    "scope": {
+        "desc": "Mandatory pre-flight scope verification — confirm an asset is authorised BEFORE "
+                "any request. Use before touching any host on a bug bounty or pentest engagement.",
+        "brief": "A deterministic scope check: read the program's in-scope and out-of-scope rules, "
+                 "resolve wildcards, verify asset ownership, respect excluded paths/rate limits, and "
+                 "stop if authorisation is unclear. Stress that no discovery source (a cert, a "
+                 "subdomain, a redirect) ever widens authorisation.",
+    },
+    "validate": {
+        "desc": "Finding validation before writing any report — a gate that kills weak or N/A "
+                "submissions. Use after a candidate finding, before report-writing.",
+        "brief": "A validation gate: reproduce from scratch, confirm real (not theoretical) impact, "
+                 "rule out known-noise/duplicate/out-of-scope, capture clean evidence, and assign a "
+                 "defensible severity. Include a short pre-submission checklist and the common "
+                 "reasons triage rejects a report.",
+    },
+    "report-writing": {
+        "desc": "Submission-ready bug bounty report writing — structure, tone, CVSS, reproduction "
+                "steps, and platform conventions (H1/Bugcrowd/Intigriti). Use when writing up a "
+                "validated finding.",
+        "brief": "How to write a report that triages fast: a clear title, summary, impact tied to "
+                 "business risk, numbered reproduction steps, redacted evidence, remediation, and "
+                 "severity. Cover tone (factual, no hype), evidence hygiene (redact cookies/tokens), "
+                 "and per-platform format notes. Templates as code blocks.",
+    },
+    "methodology": {
+        "desc": "Overall bug bounty hunting methodology — how the stages fit together (scope → "
+                "recon → surface ranking → hunting → validation → report) and how to decide what to "
+                "test next. Use to orient at the start of or when lost in an engagement.",
+        "brief": "The end-to-end operating loop: pick a target, scope it, recon, rank the surface, "
+                 "choose vuln classes by stack and feature, hunt depth-first on high-value features, "
+                 "validate, report, and iterate. Emphasise feature-driven (not just technique-driven) "
+                 "hunting and time management across a large scope.",
+    },
+}
+
+PLATFORM_PROMPT = """You are a senior bug bounty hunter writing a reusable, platform-specific hunting skill.
+
+Target platform/framework: **{human}**
+
+Write a technique catalog for hunting this specific stack. Lean on established, well-known
+knowledge of {human}'s security surface (default/debug endpoints, version fingerprints, known CVEs
+by their real identifiers, misconfigurations). You are given {count} real disclosed reports that
+mention this platform — use them to ground concrete examples and cite them, but your coverage
+should reflect the platform's full known attack surface, not only these reports.
+
+Produce these exact sections:
+
+## Fingerprinting {human}
+How to confirm a target runs this stack — headers, cookies, error pages, paths, response quirks.
+
+## Attack Surface & Default Endpoints
+The stack-specific endpoints, files, and features worth probing (with paths).
+
+## Known CVEs & Techniques
+The notable, real CVEs and attack techniques for this stack. Use real CVE IDs only; if unsure of an
+exact identifier, describe the technique without inventing a number.
+
+## Step-by-Step Hunting Methodology
+Numbered, specific, ordered: what to check first on this stack, second, third.
+
+## Payloads & Probes
+Concrete curl/HTTP probes and payloads as code blocks.
+
+## Real Impact Examples
+2-3 scenarios. When one is based on a provided report, cite its URL/ID (see Citation rules).
+
+## Chains & Compositions (Senior Hunting)
+3-5 concrete escalation chains specific to this stack, each starting primitive → second primitive →
+combined impact. Where a chain ends in a general vuln class, name the sibling skill to pivot to
+(exact names from this list): {siblings}
+
+## Related Skills
+Cross-reference the sibling skills above that pair with this platform, one line each. Use only names
+from: {siblings}
+
+## Citation rules
+- Cite a provided report only by the exact URL/ID shown in the Reports section.
+- NEVER invent a report number, bounty/dollar amount, program name, or CVE identifier.
+
+Reports mentioning {human}:
+{reports}
+
+Write clean markdown. No preamble. Start directly with ## Fingerprinting {human}.
+"""
+
+WORKFLOW_PROMPT = """You are a senior bug bounty hunter writing a reusable workflow/methodology skill
+(not a vulnerability-class skill). This is hand-crafted process knowledge, not derived from any
+report corpus.
+
+Skill: **{name}**
+
+What it must cover:
+{brief}
+
+Write a practical, actionable skill an operator can follow. Use concrete tool names, commands, and
+checklists as code blocks where useful. Organise it with clear ## sections that fit THIS skill (you
+choose the headings — it is a process guide, not a vuln template). Keep it general across targets.
+
+## Citation rules
+- You may name real, well-known tools and techniques.
+- NEVER invent a disclosed-report number, a bounty/dollar amount, or a specific program name.
+
+Where this process hands off to vulnerability-hunting skills, you may reference them by name from
+this list (exact names): {siblings}
+
+Write clean markdown. No preamble. Start directly with the first ## section.
+"""
+
+
+def _complete(client: anthropic.Anthropic, prompt: str) -> str | None:
+    """Single Claude completion with retry/backoff. Returns the text, or None on failure."""
+    for attempt in range(3):
+        try:
+            msg = client.messages.create(
+                model="claude-sonnet-4-6",
+                max_tokens=8192,
+                messages=[{"role": "user", "content": prompt}],
+            )
+            return msg.content[0].text
+        except anthropic.RateLimitError:
+            wait = 30 * (attempt + 1)
+            print(f"[*] Rate limited, waiting {wait}s...")
+            time.sleep(wait)
+        except anthropic.APIError as e:
+            print(f"[!] Claude API error: {e}")
+            break
+    return None
+
+
+def generate_platform_skill(client: anthropic.Anthropic, platform: str, reports: list[dict],
+                            siblings: list[str] | None = None) -> str:
+    """Generate a platform-specific technique-catalog skill, grounded in matched reports."""
+    report_text = ""
+    for i, r in enumerate(reports[:MAX_REPORTS_PER_SKILL], 1):
+        report_text += f"\n### Report {i}: {r['title']}\n"
+        for k, lbl in (("weakness", "Weakness"), ("program", "Program"), ("url", "URL")):
+            if r.get(k):
+                report_text += f"{lbl}: {r[k]}\n"
+        if r.get("description") and len(r["description"]) > 50:
+            report_text += f"Description:\n{r['description'][:1800]}\n"
+    if not report_text:
+        report_text = "(no corpus reports matched this platform — rely on platform knowledge)"
+    sib = ", ".join(sorted(siblings)) if siblings else "(no sibling skills available)"
+    prompt = PLATFORM_PROMPT.format(human=PLATFORM_HUMAN.get(platform, platform),
+                                    count=len(reports), reports=report_text, siblings=sib)
+    return _complete(client, prompt) or f"# {platform}\n\n*Generation failed. Try again.*\n"
+
+
+def generate_workflow_skill(client: anthropic.Anthropic, name: str,
+                            siblings: list[str] | None = None) -> str:
+    """Generate a workflow/methodology skill from its curated brief (no corpus grounding)."""
+    sib = ", ".join(sorted(siblings)) if siblings else "(no sibling skills available)"
+    prompt = WORKFLOW_PROMPT.format(name=name, brief=WORKFLOW_SPECS[name]["brief"], siblings=sib)
+    return _complete(client, prompt) or f"# {name}\n\n*Generation failed. Try again.*\n"
+
+
 def generate_skill(client: anthropic.Anthropic, vuln_class: str, reports: list[dict],
                    siblings: list[str] | None = None) -> str:
     """Send grouped reports to Claude and get a skill file back. `siblings` are the other
@@ -603,60 +826,133 @@ def generate_skill(client: anthropic.Anthropic, vuln_class: str, reports: list[d
         siblings=sib,
     )
 
-    for attempt in range(3):
-        try:
-            msg = client.messages.create(
-                model="claude-sonnet-4-6",
-                max_tokens=8192,   # room for the added chains/related sections without truncation
-                messages=[{"role": "user", "content": prompt}],
-            )
-            return msg.content[0].text
-        except anthropic.RateLimitError:
-            wait = 30 * (attempt + 1)
-            print(f"[*] Rate limited, waiting {wait}s...")
-            time.sleep(wait)
-        except anthropic.APIError as e:
-            print(f"[!] Claude API error: {e}")
-            break
-
-    return f"# {vuln_class}\n\n*Generation failed. Try again.*\n"
+    return _complete(client, prompt) or f"# {vuln_class}\n\n*Generation failed. Try again.*\n"
 
 
 def write_skill_file(out_dir: Path, vuln_class: str, content: str, report_count: int,
                      sources: list[str], analyzed: int | None = None,
-                     programs: list[str] | None = None):
-    """Write a skill as `<out_dir>/hunt-<name>/SKILL.md` (the Claude Code plugin layout, so
-    the pack is drop-in installable). `analyzed` is how many of the class' reports were
-    actually sent to the model (the top-ranked slice); `programs` are the top programs seen,
-    folded into the description so it triggers on concrete names."""
+                     programs: list[str] | None = None, *, kind: str = "vuln",
+                     prefix: str = "hunt-", description: str | None = None):
+    """Write a skill as `<out_dir>/<prefix><name>/SKILL.md` (the Claude Code plugin layout, so
+    the pack is drop-in installable). `kind` selects the frontmatter description style:
+    "vuln" (default), "platform" (a per-stack technique catalog), or "workflow" (methodology,
+    which passes its own `description`). `analyzed` is how many reports were sent to the model;
+    `programs` are the top programs seen, folded into the description so it triggers on names."""
     name = vuln_class.lower().replace(" ", "-").replace("_", "-")
     analyzed = report_count if analyzed is None else min(analyzed, report_count)
     built_from = (f"the top {analyzed} of {report_count}" if analyzed < report_count
                   else f"{report_count}")
     human = vuln_class.replace('-', ' ')
     prog_bit = f" Seen on {', '.join(programs[:4])}." if programs else ""
-    description = (
-        f"Hunting skill for {human} vulnerabilities, built from {built_from} public bug "
-        f"bounty reports with real payloads, chains, and bypasses.{prog_bit} "
-        f"Use when hunting {human} on any target."
-    )[:300]
 
-    frontmatter = f"""---
-name: hunt-{name}
-description: {description}
-sources: {", ".join(sorted(set(sources)))}
-report_count: {report_count}
-analyzed: {analyzed}
----
+    if description is None:
+        if kind == "platform":
+            phuman = PLATFORM_HUMAN.get(vuln_class, human)
+            grounded = (f" Grounded in {built_from} real disclosed reports." if report_count
+                        else "")
+            description = (
+                f"Hunting skill for {phuman} — platform-specific attack surface, default/debug "
+                f"endpoints, version fingerprints, and known CVEs.{grounded}{prog_bit} "
+                f"Use when the target runs {phuman}."
+            )[:300]
+        else:  # vuln
+            description = (
+                f"Hunting skill for {human} vulnerabilities, built from {built_from} public bug "
+                f"bounty reports with real payloads, chains, and bypasses.{prog_bit} "
+                f"Use when hunting {human} on any target."
+            )[:300]
 
-"""
-    skill_dir = out_dir / f"hunt-{name}"
+    fm_lines = [
+        "---",
+        f"name: {prefix}{name}",
+        f"description: {description}",
+        f"sources: {', '.join(sorted(set(sources)))}",
+    ]
+    # Report counts only make sense for corpus-grounded skills.
+    if kind != "workflow":
+        fm_lines += [f"report_count: {report_count}", f"analyzed: {analyzed}"]
+    frontmatter = "\n".join(fm_lines) + "\n---\n\n"
+
+    skill_dir = out_dir / f"{prefix}{name}"
     skill_dir.mkdir(parents=True, exist_ok=True)
     filepath = skill_dir / "SKILL.md"
     filepath.write_text(frontmatter + content, encoding="utf-8")
     rel = f"{skill_dir.name}/SKILL.md"
-    print(f"[+] Written: {rel} ({report_count} reports)")
+    extra = f" ({report_count} reports)" if kind != "workflow" else ""
+    print(f"[+] Written: {rel}{extra}")
     return filepath
+
+
+def _read_frontmatter(path: Path) -> dict:
+    """Minimal YAML-ish frontmatter reader (name/description/sources/report_count)."""
+    out: dict = {}
+    text = path.read_text(encoding="utf-8")
+    if not text.startswith("---"):
+        return out
+    block = text.split("---", 2)[1]
+    for line in block.splitlines():
+        if ":" in line:
+            k, v = line.split(":", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def rebuild_index_from_disk(out_dir: Path):
+    """Rebuild README.md by scanning every skill directory on disk, so an opt-in run (a
+    single platform, a subset of workflow skills) never clobbers skills written by an
+    earlier run. This replaces the previous behaviour where each run overwrote the index
+    with only its own skills."""
+    skills = []
+    for sub in sorted(out_dir.iterdir()):
+        md = sub / "SKILL.md"
+        if not (sub.is_dir() and md.exists()):
+            continue
+        fm = _read_frontmatter(md)
+        name = fm.get("name", sub.name)
+        try:
+            count = int(fm.get("report_count", "0"))
+        except ValueError:
+            count = 0
+        kind = ("workflow" if "report_count" not in fm
+                else "platform" if name.startswith("hunt-") and name[5:] in PLATFORM_SIGNATURES
+                else "vuln")
+        skills.append({"name": name, "file": f"{sub.name}/SKILL.md",
+                       "count": count, "sources": fm.get("sources", ""), "kind": kind})
+
+    order = {"vuln": 0, "platform": 1, "workflow": 2}
+    lines = [
+        "# Public Bug Bounty Skills",
+        "",
+        f"{len(skills)} skills: "
+        f"{sum(k['kind']=='vuln' for k in skills)} vuln-class, "
+        f"{sum(k['kind']=='platform' for k in skills)} platform-specific, "
+        f"{sum(k['kind']=='workflow' for k in skills)} workflow.",
+        "",
+    ]
+    for grp, head in (("vuln", "Vulnerability-class skills"),
+                      ("platform", "Platform-specific skills"),
+                      ("workflow", "Workflow / methodology skills")):
+        rows = [s for s in skills if s["kind"] == grp]
+        if not rows:
+            continue
+        lines += [f"## {head}", "", "| Skill | Reports | Sources |", "|-------|---------|---------|"]
+        key = (lambda x: -x["count"]) if grp != "workflow" else (lambda x: x["name"])
+        for s in sorted(rows, key=key):
+            cnt = "—" if grp == "workflow" else s["count"]
+            lines.append(f"| [{s['name']}]({s['file']}) | {cnt} | {s['sources']} |")
+        lines.append("")
+
+    lines += [
+        "## Usage with Claude Code",
+        "Each skill is a `<name>/SKILL.md` directory — copy the ones you want into your",
+        "project's `.claude/skills/` (or a plugin's `skills/`) and Claude Code loads them by name.",
+        "```bash",
+        "cp -r skills/hunt-idor ~/myproject/.claude/skills/",
+        "cat skills/recon/SKILL.md",
+        "```",
+    ]
+    (out_dir / "README.md").write_text("\n".join(lines), encoding="utf-8")
+    print(f"[+] Index rebuilt from disk: {out_dir}/README.md ({len(skills)} skills)")
 
 
 def write_index(out_dir: Path, skills: list[dict]):
@@ -713,12 +1009,18 @@ def parse_args():
           python public_skills_builder.py --source github --limit 100
         """),
     )
-    p.add_argument("--source", choices=["h1", "h1-public", "github", "local", "all"], default="all")
-    p.add_argument("--file", help="Path to a local JSONL(.gz) corpus (required for --source local), "
-                                  "e.g. ../Ares/data/hexbrain/reports.jsonl.gz")
+    p.add_argument("--source",
+                   choices=["h1", "h1-public", "github", "local", "platform", "workflow", "all"],
+                   default="all")
+    p.add_argument("--file", help="Path to a local JSONL(.gz) corpus (required for --source local "
+                                  "and --source platform), e.g. ../Ares/data/hexbrain/reports.jsonl.gz")
     p.add_argument("--program", help="H1 program handle (e.g. shopify, hackerone)")
     p.add_argument("--vuln-type", nargs="+", choices=list(VULN_KEYWORDS.keys()),
                    help="Only generate skills for these vuln classes")
+    p.add_argument("--platform", nargs="+", choices=list(PLATFORM_SIGNATURES.keys()),
+                   help="With --source platform: only these platforms (default: all)")
+    p.add_argument("--workflow", nargs="+", choices=list(WORKFLOW_SPECS.keys()),
+                   help="With --source workflow: only these workflow skills (default: all)")
     p.add_argument("--limit", type=int, default=500,
                    help="Max reports to fetch (default: 500; use 0 for the whole local corpus)")
     p.add_argument("--out", default="skills", help="Output directory (default: skills/)")
@@ -749,14 +1051,51 @@ def main():
         print("[!] Set ANTHROPIC_API_KEY in .env or environment")
         sys.exit(1)
 
-    if args.source == "local" and not args.file:
-        print("[!] --source local requires --file <path-to-corpus.jsonl[.gz]>")
+    if args.source in ("local", "platform") and not args.file:
+        print(f"[!] --source {args.source} requires --file <path-to-corpus.jsonl[.gz]>")
         sys.exit(1)
 
     out_dir = Path(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
 
     client = anthropic.Anthropic(api_key=anthropic_key)
+
+    # --- Platform-specific skills: mine the corpus for per-stack matches ---
+    if args.source == "platform":
+        corpus = fetch_local_jsonl(args.file, args.limit)
+        wanted = args.platform or list(PLATFORM_SIGNATURES.keys())
+        sibling_names = sorted(f"hunt-{c}" for c in VULN_KEYWORDS)
+        for plat in wanted:
+            matches = match_platform_reports(corpus, plat)
+            print(f"\n[*] Generating platform skill: {plat} "
+                  f"({len(matches)} matched reports)...")
+            content = generate_platform_skill(client, plat, matches, sibling_names)
+            prog_counts = defaultdict(int)
+            for r in matches[:MAX_REPORTS_PER_SKILL]:
+                if r.get("program"):
+                    prog_counts[r["program"]] += 1
+            top = [p for p, _ in sorted(prog_counts.items(), key=lambda x: -x[1])]
+            write_skill_file(out_dir, plat, content, len(matches),
+                             ["local"] if matches else ["knowledge"],
+                             min(MAX_REPORTS_PER_SKILL, len(matches)) or None,
+                             top, kind="platform")
+            time.sleep(1)
+        rebuild_index_from_disk(out_dir)
+        return
+
+    # --- Workflow / methodology skills: authored from curated briefs, no corpus ---
+    if args.source == "workflow":
+        wanted = args.workflow or list(WORKFLOW_SPECS.keys())
+        sibling_names = sorted(f"hunt-{c}" for c in VULN_KEYWORDS)
+        for name in wanted:
+            print(f"\n[*] Generating workflow skill: {name}...")
+            content = generate_workflow_skill(client, name, sibling_names)
+            write_skill_file(out_dir, name, content, 0, ["knowledge"],
+                             kind="workflow", prefix="",
+                             description=WORKFLOW_SPECS[name]["desc"])
+            time.sleep(1)
+        rebuild_index_from_disk(out_dir)
+        return
 
     # --- Fetch reports ---
     all_reports: list[dict] = []
@@ -847,7 +1186,7 @@ def main():
         print("\n[*] Interrupted. Saving index for skills generated so far...")
 
     if skills_written:
-        write_index(out_dir, skills_written)
+        rebuild_index_from_disk(out_dir)
         print(f"\n[+] Done. {len(skills_written)} skills written to {out_dir}/")
     else:
         print("[!] No skills generated.")

@@ -54,6 +54,13 @@ cp .env.example .env
 | HackerOne REST API | H1 API key | Your own resolved reports |
 | GitHub writeup repos | None (optional token) | 1,200+ community writeups |
 | Local JSONL corpus | None | A pre-scraped corpus you already have, **with full report bodies** |
+| Platform mining | None (needs a corpus) | Per-stack technique catalogs (Laravel, Spring Boot, SAML, Okta, K8s, Next.js, ASP.NET), grounded in corpus matches |
+| Workflow briefs | None | Methodology skills (recon, scope, validate, report-writing, methodology) authored from curated briefs |
+
+Three kinds of skill come out of this tool:
+- **Vulnerability-class** (`--source local`/`h1`/`github`/`all`) — one `hunt-<class>` per vuln class, grouped from the reports.
+- **Platform-specific** (`--source platform`) — a `hunt-<platform>` per stack. The corpus isn't labelled by platform, so the tool mines each report's title+body for platform fingerprints and hands the matches to the model as real-world corroboration; the skill itself is a knowledge-led technique catalog (default/debug endpoints, version fingerprints, known CVEs).
+- **Workflow / methodology** (`--source workflow`) — process skills (`recon`, `scope`, `validate`, `report-writing`, `methodology`). These are *not* derived from the report corpus — they're authored from a curated brief plus model knowledge, named plainly (no `hunt-` prefix).
 
 ---
 
@@ -108,7 +115,18 @@ python3 public_skills_builder.py --source h1 --program shopify --limit 200
 # Local pre-scraped corpus (one JSON object per line, .jsonl or .jsonl.gz)
 # --limit 0 uses the whole corpus; the local source is opt-in and never part of --source all
 python3 public_skills_builder.py --source local --file path/to/reports.jsonl.gz --limit 0
+
+# Platform-specific technique catalogs (mines the corpus for per-stack matches)
+python3 public_skills_builder.py --source platform --file path/to/reports.jsonl.gz
+python3 public_skills_builder.py --source platform --file corpus.jsonl.gz --platform laravel springboot
+
+# Workflow / methodology skills (authored from curated briefs, no corpus)
+python3 public_skills_builder.py --source workflow
+python3 public_skills_builder.py --source workflow --workflow recon scope
 ```
+
+The index (`skills/README.md`) is rebuilt from whatever is on disk after every run, so running
+these passes separately layers all three kinds into one grouped index instead of overwriting it.
 
 ### Local JSONL corpus
 
